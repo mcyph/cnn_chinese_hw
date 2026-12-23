@@ -12,6 +12,11 @@ if HAVE_NUMBA:
 
     @_njit(nogil=True, cache=True)
     def _draw_faded_bresenham_csr_nb(a, xs, ys, stroke_ptr):
+        h = a.shape[0]
+        w = a.shape[1]
+        c = a.shape[2]
+        if c < 3 or h <= 0 or w <= 0:
+            return
         out_x, out_y, out_ptr = _bresenham_csr_nb(xs, ys, stroke_ptr)
         n_strokes = stroke_ptr.shape[0] - 1
         for j in range(n_strokes):
@@ -31,12 +36,13 @@ if HAVE_NUMBA:
                 v1 = (0.2 + stroke_pc * 0.8) * 255.0
                 x = out_x[start + i]
                 y = out_y[start + i]
-                if v0 > float(a[y, x, 0]):
-                    a[y, x, 0] = v0
-                if v1 > float(a[y, x, 1]):
-                    a[y, x, 1] = v1
-                if v2 > float(a[y, x, 2]):
-                    a[y, x, 2] = v2
+                if 0 <= x < w and 0 <= y < h:
+                    if v0 > float(a[y, x, 0]):
+                        a[y, x, 0] = v0
+                    if v1 > float(a[y, x, 1]):
+                        a[y, x, 1] = v1
+                    if v2 > float(a[y, x, 2]):
+                        a[y, x, 2] = v2
 else:
     _draw_faded_bresenham_csr_nb = None
 
@@ -96,6 +102,9 @@ def draw_faded_brensenham_lines(a, strokes_list):
         xs, ys, ptr = _pack_strokes_int_csr(strokes_list)
         _draw_faded_bresenham_csr_nb(a, xs, ys, ptr)
         return
+    h, w, c = a.shape[0], a.shape[1], a.shape[2]
+    if c < 3 or h <= 0 or w <= 0:
+        return
     for j, stroke_list in enumerate(strokes_list):
         i = 0
         item_list = []
@@ -137,9 +146,10 @@ def draw_faded_brensenham_lines(a, strokes_list):
                 else 1.0
             )
 
-            a[y, x, 0] = max(a[y, x, 0], opacity1*255)
-            a[y, x, 1] = max(a[y, x, 1], opacity2*255)
-            a[y, x, 2] = max(a[y, x, 2], (1.0-strokes_pc)*255)
+            if 0 <= x < w and 0 <= y < h:
+                a[y, x, 0] = max(a[y, x, 0], opacity1*255)
+                a[y, x, 1] = max(a[y, x, 1], opacity2*255)
+                a[y, x, 2] = max(a[y, x, 2], (1.0-strokes_pc)*255)
 
 
 def draw_in_place(array, strokes_list, reverse_direction=False):

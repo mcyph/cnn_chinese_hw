@@ -95,15 +95,18 @@ if HAVE_NUMBA:
                             most = idx
                     dist = float(max_d)
                 else:
-                    max_d = 0
+                    max_d = 0.0
                     most = -1
+                    fa = float(a)
+                    fb = float(b)
+                    fc = float(c)
                     for idx in range(lo, hi + 1):
-                        d = abs(a * ys[idx] - b * xs[idx] + c)
+                        d = abs(fa * float(ys[idx]) - fb * float(xs[idx]) + fc)
                         if d > max_d:
                             max_d = d
                             most = idx
-                    denom = a * a + b * b
-                    dist = float((max_d * max_d) // denom) if denom != 0 else 0.0
+                    denom = fa * fa + fb * fb
+                    dist = (float(max_d) * float(max_d)) // denom if denom != 0.0 else 0.0
             if dist > error_thresh and most >= 0:
                 st_lo[sp] = most
                 st_hi[sp] = hi
@@ -114,10 +117,10 @@ if HAVE_NUMBA:
             else:
                 kept[k] = hi
                 k += 1
-        # Match get_vertex: start with [nodes[0]], extend if first kept != 0.
+        # Match get_vertex: start with [nodes[0]], extend if first kept coord != start coord.
         out = np.empty(k + 1, dtype=np.int64)
         out[0] = start
-        if k > 0 and kept[0] != start:
+        if k > 0 and (xs[kept[0]] != xs[start] or ys[kept[0]] != ys[start]):
             for i in range(k):
                 out[i + 1] = kept[i]
             return out[:k + 1]
@@ -215,6 +218,9 @@ class HWStrokesAugmenter:
         :param do_augment: apply random geometric augmentation first
         :return: numpy uint8 array of shape (image_size, image_size, 3)
         """
+        if isinstance(image_size, bool) or int(image_size) < 1:
+            raise ValueError(f"image_size must be >= 1, got {image_size!r}")
+        image_size = int(image_size)
         if do_augment:
             strokes = self.augment_strokes()
         else:
