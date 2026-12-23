@@ -1,8 +1,73 @@
-from cnn_chinese_hw.stroke_tools.brensenham_line import brensenham_line
-from cnn_chinese_hw.stroke_tools.xiaolinwu import line, fading_line
+import numpy as np
+
+from cnn_chinese_hw.stroke_tools.brensenham_line import (
+    HAVE_NUMBA,
+    _bresenham_csr_nb,
+    brensenham_line,
+)
+from cnn_chinese_hw.stroke_tools.xiaolinwu import draw_strokes_xiaolinwu
+
+if HAVE_NUMBA:
+    from numba import njit as _njit
+
+    @_njit(nogil=True, cache=True)
+    def _draw_faded_bresenham_csr_nb(a, xs, ys, stroke_ptr):
+        out_x, out_y, out_ptr = _bresenham_csr_nb(xs, ys, stroke_ptr)
+        n_strokes = stroke_ptr.shape[0] - 1
+        for j in range(n_strokes):
+            start = out_ptr[j]
+            end = out_ptr[j + 1]
+            total = end - start
+            if total <= 0:
+                continue
+            strokes_pc = j / (n_strokes - 1) if n_strokes > 1 else 1.0
+            v2 = (1.0 - strokes_pc) * 255.0
+            for i in range(total):
+                if total == 1:
+                    stroke_pc = 1.0
+                else:
+                    stroke_pc = i / (total - 1)
+                v0 = (0.2 + (1.0 - stroke_pc) * 0.8) * 255.0
+                v1 = (0.2 + stroke_pc * 0.8) * 255.0
+                x = out_x[start + i]
+                y = out_y[start + i]
+                if v0 > float(a[y, x, 0]):
+                    a[y, x, 0] = v0
+                if v1 > float(a[y, x, 1]):
+                    a[y, x, 1] = v1
+                if v2 > float(a[y, x, 2]):
+                    a[y, x, 2] = v2
+else:
+    _draw_faded_bresenham_csr_nb = None
+
+
+def _pack_strokes_int_csr(strokes_list):
+    n_strokes = len(strokes_list)
+    ptr = np.empty(n_strokes + 1, dtype=np.int64)
+    ptr[0] = 0
+    total = 0
+    for s in strokes_list:
+        total += len(s)
+    xs = np.empty(total, dtype=np.int64)
+    ys = np.empty(total, dtype=np.int64)
+    pos = 0
+    for idx, stroke in enumerate(strokes_list):
+        for pt in stroke:
+            xs[pos] = int(pt[0])
+            ys[pos] = int(pt[1])
+            pos += 1
+        ptr[idx + 1] = pos
+    return xs, ys, ptr
 
 
 def points_to_plot(strokes_list):
+    if _bresenham_csr_nb is not None and strokes_list:
+        xs, ys, ptr = _pack_strokes_int_csr(strokes_list)
+        out_x, out_y, out_ptr = _bresenham_csr_nb(xs, ys, ptr)
+        return [
+            [(int(out_x[k]), int(out_y[k])) for k in range(int(out_ptr[j]), int(out_ptr[j + 1]))]
+            for j in range(len(strokes_list))
+        ]
     return_list = []
 
     for stroke_list in strokes_list:
@@ -27,6 +92,10 @@ def points_to_plot(strokes_list):
 
 
 def draw_faded_brensenham_lines(a, strokes_list):
+    if _draw_faded_bresenham_csr_nb is not None and isinstance(a, np.ndarray) and a.ndim == 3 and strokes_list:
+        xs, ys, ptr = _pack_strokes_int_csr(strokes_list)
+        _draw_faded_bresenham_csr_nb(a, xs, ys, ptr)
+        return
     for j, stroke_list in enumerate(strokes_list):
         i = 0
         item_list = []
@@ -74,44 +143,11 @@ def draw_faded_brensenham_lines(a, strokes_list):
 
 
 def draw_in_place(array, strokes_list, reverse_direction=False):
-    for stroke_list in strokes_list:
-        i = 0
-        last_stroke = None
-        for stroke in stroke_list:
-            if not i:
-                i += 1
-                last_stroke = stroke
-                continue
-
-            if reverse_direction:
-                x1, y1, x2, y2 = (
-                    stroke[0], stroke[1],
-                    last_stroke[0], last_stroke[1]
-                )
-                if len(stroke_list) > 2:
-                    pc = 1.0-((i - 1) / (len(stroke_list) - 2))
-            else:
-                x1, y1, x2, y2 = (
-                    last_stroke[0], last_stroke[1],
-                    stroke[0], stroke[1]
-                )
-                if len(stroke_list) > 2:
-                    pc = (i - 1) / (len(stroke_list) - 2)
-
-            if i > 0 and len(stroke_list) == 2:
-                # Single set of points: fade as a whole
-                #print(stroke, last_stroke)
-                fading_line(array, x1, y1, x2, y2)
-            elif i > 0:
-                # Multiple points: fade for each part
-                # This might play up if there's a really
-                # long portion with a short portion, but
-                # hopefully it'll work ok most of the time
-
-                line(
-                    array, x1, y1, x2, y2,
-                    opacity=0.2+(1.0-pc)*0.8
-                )
-
-            last_stroke = stroke
-            i += 1
+    draw_strokes_xiaolinwu(
+        array,
+        strokes_list,
+        reverse_direction=reverse_direction,
+        fade=True,
+        binary=False,
+        clamp_zero=False,
+    )

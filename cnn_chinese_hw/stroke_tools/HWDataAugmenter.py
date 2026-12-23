@@ -4,8 +4,169 @@ import numpy as np
 from random import randint
 from cnn_chinese_hw.stroke_tools.points_normalized import points_normalized
 from cnn_chinese_hw.stroke_tools.points_to_plot import draw_faded_brensenham_lines
+from cnn_chinese_hw.stroke_tools.brensenham_line import HAVE_NUMBA
+from cnn_chinese_hw.stroke_tools.get_vertex import TOMOE_WRITING_WIDTH, get_vertex
 
-from cnn_chinese_hw.stroke_tools.get_vertex import get_vertex
+if HAVE_NUMBA:
+    from numba import njit as _njit
+
+    @_njit(nogil=True, cache=True)
+    def _normalize_points_nb(xs, ys, width, height):
+        n = xs.shape[0]
+        ox = np.empty(n, dtype=np.int64)
+        oy = np.empty(n, dtype=np.int64)
+        if n == 0:
+            return ox, oy
+        min_x = xs[0]
+        max_x = xs[0]
+        min_y = ys[0]
+        max_y = ys[0]
+        for i in range(1, n):
+            xv = xs[i]
+            yv = ys[i]
+            if xv < min_x:
+                min_x = xv
+            if xv > max_x:
+                max_x = xv
+            if yv < min_y:
+                min_y = yv
+            if yv > max_y:
+                max_y = yv
+        dx = max_x - min_x
+        dy = max_y - min_y
+        sx = (float(width) / dx) if dx != 0.0 else 1.0
+        sy = (float(height) / dy) if dy != 0.0 else 1.0
+        for i in range(n):
+            rx = int(round((xs[i] - min_x) * sx))
+            ry = int(round((ys[i] - min_y) * sy))
+            if rx < 0:
+                rx = 0
+            elif rx > width:
+                rx = width
+            if ry < 0:
+                ry = 0
+            elif ry > height:
+                ry = height
+            ox[i] = rx
+            oy[i] = ry
+        return ox, oy
+
+    @_njit(nogil=True, cache=True)
+    def _rdp_iterative_nb(xs, ys, start, end, error_thresh):
+        count = end - start
+        if count <= 1:
+            out = np.empty(count, dtype=np.int64)
+            if count == 1:
+                out[0] = start
+            return out
+        # Explicit stack of (lo, hi) pairs; max depth is count.
+        st_lo = np.empty(count * 2, dtype=np.int64)
+        st_hi = np.empty(count * 2, dtype=np.int64)
+        sp = 0
+        st_lo[sp] = start
+        st_hi[sp] = end - 1
+        sp += 1
+        kept = np.empty(count + 1, dtype=np.int64)
+        k = 0
+        while sp > 0:
+            sp -= 1
+            lo = st_lo[sp]
+            hi = st_hi[sp]
+            if lo == hi:
+                dist = 0.0
+                most = -1
+            else:
+                fx = xs[lo]
+                fy = ys[lo]
+                lx = xs[hi]
+                ly = ys[hi]
+                a = lx - fx
+                b = ly - fy
+                c = ly * fx - lx * fy
+                if a == 0 and b == 0:
+                    max_d = 0
+                    most = -1
+                    for idx in range(lo, hi + 1):
+                        ddx = xs[idx] - fx
+                        ddy = ys[idx] - fy
+                        d = ddx * ddx + ddy * ddy
+                        if d > max_d:
+                            max_d = d
+                            most = idx
+                    dist = float(max_d)
+                else:
+                    max_d = 0
+                    most = -1
+                    for idx in range(lo, hi + 1):
+                        d = abs(a * ys[idx] - b * xs[idx] + c)
+                        if d > max_d:
+                            max_d = d
+                            most = idx
+                    denom = a * a + b * b
+                    dist = float((max_d * max_d) // denom) if denom != 0 else 0.0
+            if dist > error_thresh and most >= 0:
+                st_lo[sp] = most
+                st_hi[sp] = hi
+                sp += 1
+                st_lo[sp] = lo
+                st_hi[sp] = most
+                sp += 1
+            else:
+                kept[k] = hi
+                k += 1
+        # Match get_vertex: start with [nodes[0]], extend if first kept != 0.
+        out = np.empty(k + 1, dtype=np.int64)
+        out[0] = start
+        if k > 0 and kept[0] != start:
+            for i in range(k):
+                out[i + 1] = kept[i]
+            return out[:k + 1]
+        return out[:1]
+else:
+    _normalize_points_nb = None
+    _rdp_iterative_nb = None
+
+
+def _fast_normalize_and_vertices(strokes, width=1000, height=1000, find_vertices=False, vertice_error_scale=1.0):
+    if _normalize_points_nb is None or not strokes:
+        out = points_normalized(strokes, width=width, height=height)
+        if find_vertices:
+            out = [get_vertex(stroke, vertice_error_scale) for stroke in out]
+        return out
+    n_strokes = len(strokes)
+    ptr = np.empty(n_strokes + 1, dtype=np.int64)
+    ptr[0] = 0
+    total = 0
+    for s in strokes:
+        total += len(s)
+    if total == 0:
+        return [[] for _ in strokes]
+    xs = np.empty(total, dtype=np.float64)
+    ys = np.empty(total, dtype=np.float64)
+    pos = 0
+    for idx, stroke in enumerate(strokes):
+        for x, y in stroke:
+            xs[pos] = float(x)
+            ys[pos] = float(y)
+            pos += 1
+        ptr[idx + 1] = pos
+    nx, ny = _normalize_points_nb(xs, ys, int(width), int(height))
+    if not find_vertices:
+        return [
+            [(int(nx[k]), int(ny[k])) for k in range(int(ptr[j]), int(ptr[j + 1]))]
+            for j in range(n_strokes)
+        ]
+    err = float((TOMOE_WRITING_WIDTH * TOMOE_WRITING_WIDTH) // 4444) * float(vertice_error_scale)
+    out = []
+    for j in range(n_strokes):
+        a = int(ptr[j])
+        b = int(ptr[j + 1])
+        if b <= a:
+            out.append([])
+            continue
+        keep = _rdp_iterative_nb(nx, ny, a, b, err)
+        out.append([(int(nx[idx]), int(ny[idx])) for idx in keep])
+    return out
 
 
 class HWStrokesAugmenter:
@@ -15,12 +176,11 @@ class HWStrokesAugmenter:
     radial distortion). See ``raster_strokes`` for the output format."""
 
     def __init__(self, strokes, find_vertices=False, vertice_error_scale=1.0):
-        strokes = points_normalized(
-            strokes, width=1000, height=1000
+        self.strokes = _fast_normalize_and_vertices(
+            strokes, width=1000, height=1000,
+            find_vertices=find_vertices,
+            vertice_error_scale=vertice_error_scale,
         )
-        if find_vertices:
-            strokes = [get_vertex(stroke, vertice_error_scale) for stroke in strokes]
-        self.strokes = strokes
 
     def augment_strokes(self):
         """
@@ -61,7 +221,7 @@ class HWStrokesAugmenter:
             strokes = self.strokes[:]
 
         # Make the points in `strokes` not exceed the rastered image size
-        strokes = points_normalized(strokes, image_size - 1, image_size - 1)
+        strokes = _fast_normalize_and_vertices(strokes, image_size - 1, image_size - 1)
 
         r = np.zeros(shape=(image_size, image_size, 3), dtype=np.uint8)
         draw_faded_brensenham_lines(r, strokes)
