@@ -28,6 +28,7 @@ Training recipe (see docs/ARCHITECTURE.md for citations):
 import math
 import copy
 import time
+import inspect
 import torch
 import random
 import argparse
@@ -122,12 +123,73 @@ class ModelEMA:
         d = self.decay
         if self.warmup:
             d = min(d, (1 + self.step) / (10 + self.step))
-        for ema_p, p in zip(self.ema.state_dict().values(),
-                            model.state_dict().values()):
-            if ema_p.dtype.is_floating_point:
-                ema_p.mul_(d).add_(p.detach(), alpha=1 - d)
+        alpha = 1.0 - d
+        ema_vals = self.ema.state_dict().values()
+        model_vals = model.state_dict().values()
+        groups = {}
+        non_floats = []
+        for ema_p, p in zip(ema_vals, model_vals):
+            p_det = p.detach()
+            if ema_p.dtype.is_floating_point and p_det.dtype == ema_p.dtype and p_det.device == ema_p.device:
+                key = (ema_p.device, ema_p.dtype)
+                pair = groups.get(key)
+                if pair is None:
+                    pair = ([], [])
+                    groups[key] = pair
+                pair[0].append(ema_p)
+                pair[1].append(p_det)
             else:
-                ema_p.copy_(p)
+                non_floats.append((ema_p, p_det))
+
+        use_foreach = hasattr(torch, '_foreach_mul_') and hasattr(torch, '_foreach_add_')
+        for ema_list, src_list in groups.values():
+            if use_foreach and len(ema_list) > 1:
+                try:
+                    torch._foreach_mul_(ema_list, d)
+                    torch._foreach_add_(ema_list, src_list, alpha=alpha)
+                    continue
+                except (RuntimeError, NotImplementedError, TypeError):
+                    pass
+            for ema_p, p_det in zip(ema_list, src_list):
+                ema_p.mul_(d).add_(p_det, alpha=alpha)
+
+        for ema_p, p_det in non_floats:
+            if ema_p.dtype.is_floating_point:
+                ema_p.mul_(d).add_(p_det, alpha=alpha)
+            else:
+                ema_p.copy_(p_det)
+
+
+def _adamw_supports_fused(device: str) -> bool:
+    if device != 'cuda' or getattr(torch.version, 'hip', None) is not None:
+        return False
+    try:
+        return 'fused' in inspect.signature(torch.optim.AdamW).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _make_adamw(params, lr: float, weight_decay: float, device: str):
+    if _adamw_supports_fused(device):
+        try:
+            return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
+
+def _select_amp(device: str, enabled: bool):
+    """Return ``(amp_enabled, amp_dtype, use_grad_scaler)``."""
+    if not (enabled and device == 'cuda'):
+        return False, torch.float32, False
+    bf16_ok = False
+    try:
+        bf16_ok = bool(torch.cuda.is_bf16_supported())
+    except Exception:
+        bf16_ok = False
+    if bf16_ok:
+        return True, torch.bfloat16, False
+    return True, torch.float16, True
 
 
 def make_scheduler(optimizer, train_cfg, steps_per_epoch):
@@ -144,22 +206,30 @@ def make_scheduler(optimizer, train_cfg, steps_per_epoch):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, topk=10):
-    """Returns ``(top1, topk)`` accuracy."""
+def evaluate(model, loader, device, topk=10, channels_last=False,
+             amp_enabled=False, amp_dtype=torch.bfloat16):
+    """Returns ``(top1, topk)`` accuracy with sync-free device accumulation."""
     model.eval()
-    top1 = topk_correct = total = 0
+    dev = torch.device(device)
+    top1 = torch.zeros((), device=dev, dtype=torch.long)
+    topk_correct = torch.zeros((), device=dev, dtype=torch.long)
+    total = 0
     for x, y in loader:
-        x = x.to(device, non_blocking=True)
-        y = y.to(device, non_blocking=True)
-        logits = model(x)
+        if channels_last and dev.type == 'cuda' and x.ndim == 4:
+            x = x.to(dev, memory_format=torch.channels_last, non_blocking=True)
+        else:
+            x = x.to(dev, non_blocking=True)
+        y = y.to(dev, non_blocking=True)
+        with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=(amp_enabled and dev.type == 'cuda')):
+            logits = model(x)
         k = min(topk, logits.shape[1])
         _, pred_k = logits.topk(k, dim=1)
         correct = pred_k == y[:, None]
-        top1 += correct[:, 0].sum().item()
-        topk_correct += correct.any(dim=1).sum().item()
-        total += y.numel()
+        top1 += correct[:, 0].sum()
+        topk_correct += correct.any(dim=1).sum()
+        total += int(y.size(0))
     total = max(total, 1)
-    return top1 / total, topk_correct / total
+    return top1.item() / total, topk_correct.item() / total
 
 
 def save_checkpoint(path, model, ema, store, model_cfg, data_cfg,
@@ -178,7 +248,8 @@ def save_checkpoint(path, model, ema, store, model_cfg, data_cfg,
     }, path)
 
 
-def calibrate_checkpoint(path, val_loader, device, *, partition_metadata=None):
+def calibrate_checkpoint(path, val_loader, device, *, partition_metadata=None,
+                         channels_last=False):
     """Post-hoc temperature scaling (Guo et al., "On Calibration of Modern
     Neural Networks", ICML 2017, arXiv:1706.04599). Fits a single scalar T that
     divides the logits and fits held-out negative log likelihood. A positive T
@@ -188,15 +259,24 @@ def calibrate_checkpoint(path, val_loader, device, *, partition_metadata=None):
     import os
     if not os.path.exists(path):
         return
-    ckpt = torch.load(path, map_location=device, weights_only=True)
-    model = build_model(config.ModelConfig(**ckpt['model_cfg'])).to(device)
+    dev = torch.device(device)
+    ckpt = torch.load(path, map_location=dev, weights_only=True)
+    model = build_model(config.ModelConfig(**ckpt['model_cfg']))
+    if channels_last and dev.type == 'cuda':
+        model = model.to(dev, memory_format=torch.channels_last)
+    else:
+        model = model.to(dev)
     model.load_state_dict(ckpt.get('ema_state') or ckpt['model_state'])
     model.eval()
 
     logits_all, labels_all = [], []
     with torch.no_grad():
         for x, y in val_loader:
-            logits_all.append(model(x.to(device)).float().cpu())
+            if channels_last and dev.type == 'cuda' and x.ndim == 4:
+                x = x.to(dev, memory_format=torch.channels_last, non_blocking=True)
+            else:
+                x = x.to(dev, non_blocking=True)
+            logits_all.append(model(x).float().cpu())
             labels_all.append(y)
     if not logits_all:
         return
@@ -228,11 +308,13 @@ def calibrate_checkpoint(path, val_loader, device, *, partition_metadata=None):
     print(f"Calibration: fitted temperature T={t:.3f}; updated checkpoint.")
 
 
-def train(data_cfg, model_cfg, train_cfg, cache=True):
+def train(data_cfg, model_cfg, train_cfg, cache=True,
+          channels_last=True, compile_model=False):
     seed_everything(train_cfg.seed)
     generator = torch.Generator().manual_seed(train_cfg.seed)
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Device: {device}")
+    use_channels_last = bool(channels_last and device == 'cuda')
+    print(f"Device: {device} (channels_last={use_channels_last})")
 
     # A small-sample (--smoke) run gets its own file: the toy model must never
     # replace the checkpoint the recognizer serves.
@@ -251,26 +333,38 @@ def train(data_cfg, model_cfg, train_cfg, cache=True):
         sampler = None
         shuffle = True
 
+    pin = (device == 'cuda')
+    persist = data_cfg.num_workers > 0
     train_loader = DataLoader(
         train_ds, batch_size=train_cfg.batch_size, shuffle=shuffle,
         sampler=sampler, num_workers=data_cfg.num_workers,
-        pin_memory=(device == 'cuda'), drop_last=True,
-        persistent_workers=data_cfg.num_workers > 0,
+        pin_memory=pin, drop_last=True,
+        persistent_workers=persist,
         worker_init_fn=_worker_init_fn, generator=generator,
     )
     val_loader = DataLoader(
         Subset(val_ds, partitions.selection), batch_size=train_cfg.batch_size, shuffle=False,
-        num_workers=data_cfg.num_workers, pin_memory=(device == 'cuda'),
+        num_workers=data_cfg.num_workers, pin_memory=pin, persistent_workers=persist,
     )
-    calibration_loader = DataLoader(Subset(val_ds, partitions.calibration), batch_size=train_cfg.batch_size,
-        shuffle=False, num_workers=data_cfg.num_workers, pin_memory=(device == 'cuda'))
-    test_loader = DataLoader(Subset(val_ds, partitions.test), batch_size=train_cfg.batch_size,
-        shuffle=False, num_workers=data_cfg.num_workers, pin_memory=(device == 'cuda'))
+    calibration_loader = DataLoader(
+        Subset(val_ds, partitions.calibration), batch_size=train_cfg.batch_size,
+        shuffle=False, num_workers=data_cfg.num_workers, pin_memory=pin,
+        persistent_workers=persist,
+    )
+    test_loader = DataLoader(
+        Subset(val_ds, partitions.test), batch_size=train_cfg.batch_size,
+        shuffle=False, num_workers=data_cfg.num_workers, pin_memory=pin,
+        persistent_workers=persist,
+    )
     print(f"Held-out corpus: selection={len(partitions.selection)} calibration={len(partitions.calibration)} "
           f"test={len(partitions.test)} training_duplicates_excluded={len(partitions.excluded_training_duplicates)}; "
           "writer/device independence unavailable")
 
-    model = build_model(model_cfg).to(device)
+    model = build_model(model_cfg)
+    if use_channels_last:
+        model = model.to(device, memory_format=torch.channels_last)
+    else:
+        model = model.to(device)
     print(f"Model: {model.num_parameters() / 1e6:.2f}M params, "
           f"{model_cfg.num_classes} classes")
 
@@ -278,20 +372,29 @@ def train(data_cfg, model_cfg, train_cfg, cache=True):
         optimizer = SAM(model.parameters(), torch.optim.AdamW,
                         rho=train_cfg.sam_rho, adaptive=train_cfg.sam_adaptive,
                         lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
-        amp_enabled = False  # SAM's two-step update is run in full precision
+        amp_enabled, amp_dtype, use_scaler = False, torch.float32, False
         print(f"Optimizer: SAM(AdamW) rho={train_cfg.sam_rho} "
               f"adaptive={train_cfg.sam_adaptive} (AMP off)")
     else:
-        optimizer = torch.optim.AdamW(
+        optimizer = _make_adamw(
             model.parameters(), lr=train_cfg.lr,
-            weight_decay=train_cfg.weight_decay,
+            weight_decay=train_cfg.weight_decay, device=device,
         )
-        amp_enabled = train_cfg.amp and device == 'cuda'
+        amp_enabled, amp_dtype, use_scaler = _select_amp(device, train_cfg.amp)
 
     scheduler = make_scheduler(optimizer, train_cfg, len(train_loader))
     criterion = nn.CrossEntropyLoss(label_smoothing=train_cfg.label_smoothing)
-    scaler = torch.amp.GradScaler('cuda', enabled=amp_enabled)
+    scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
     ema = ModelEMA(model, train_cfg.ema_decay, warmup=train_cfg.ema_warmup)
+
+    train_model = model
+    if compile_model and hasattr(torch, 'compile'):
+        try:
+            train_model = torch.compile(model, mode="default")
+            print("Compiled model with torch.compile(mode='default')")
+        except (RuntimeError, TypeError, NotImplementedError) as exc:
+            print(f"torch.compile unavailable ({exc}); continuing eager.")
+            train_model = model
 
     def mixed_loss(out, y_a, y_b, lam):
         return lam * criterion(out, y_a) + (1 - lam) * criterion(out, y_b)
@@ -301,11 +404,14 @@ def train(data_cfg, model_cfg, train_cfg, cache=True):
     saved = False
 
     for epoch in range(train_cfg.epochs):
-        model.train()
+        train_model.train()
         t0 = time.time()
-        running = 0.0
+        running_loss = torch.zeros((), device=device, dtype=torch.float32)
         for i, (x, y) in enumerate(train_loader):
-            x = x.to(device, non_blocking=True)
+            if use_channels_last and x.ndim == 4:
+                x = x.to(device, memory_format=torch.channels_last, non_blocking=True)
+            else:
+                x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
 
             x, y_a, y_b, lam = mixup_cutmix(x, y, train_cfg)
@@ -314,33 +420,43 @@ def train(data_cfg, model_cfg, train_cfg, cache=True):
                 # Two passes: ascent to the worst-case nearby point, then the
                 # real descent step computed there (Foret et al., ICLR 2021).
                 enable_running_stats(model)
-                loss = mixed_loss(model(x), y_a, y_b, lam)
+                loss = mixed_loss(train_model(x), y_a, y_b, lam)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
                 optimizer.first_step(zero_grad=True)
 
                 disable_running_stats(model)  # don't double-count BN stats
-                mixed_loss(model(x), y_a, y_b, lam).backward()
+                mixed_loss(train_model(x), y_a, y_b, lam).backward()
                 nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
                 optimizer.second_step(zero_grad=True)
             else:
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast('cuda', enabled=scaler.is_enabled()):
-                    loss = mixed_loss(model(x), y_a, y_b, lam)
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
+                with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
+                    loss = mixed_loss(train_model(x), y_a, y_b, lam)
+                if use_scaler:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+                    optimizer.step()
 
             scheduler.step()
             ema.update(model)
-            running += loss.item()
+            running_loss += loss.detach().float()
 
-        val_top1, val_topk = evaluate(ema.ema, val_loader, device, train_cfg.topk)
+        epoch_loss = running_loss.item() / max(len(train_loader), 1)
+        val_top1, val_topk = evaluate(
+            ema.ema, val_loader, device, train_cfg.topk,
+            channels_last=use_channels_last,
+            amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+        )
         lr_now = scheduler.get_last_lr()[0]
         print(f"epoch {epoch + 1:3d}/{train_cfg.epochs} "
-              f"loss={running / len(train_loader):.4f} "
+              f"loss={epoch_loss:.4f} "
               f"val_top1={val_top1:.4f} val_top{train_cfg.topk}={val_topk:.4f} "
               f"lr={lr_now:.2e} ({time.time() - t0:.1f}s)")
 
@@ -369,10 +485,18 @@ def train(data_cfg, model_cfg, train_cfg, cache=True):
 
     # Never fit a temperature on checkpoint-selection observations. The test
     # partition is evaluated once, after both selection and calibration finish.
-    calibrate_checkpoint(ckpt_path, calibration_loader, device, partition_metadata=asdict(partitions))
+    calibrate_checkpoint(
+        ckpt_path, calibration_loader, device,
+        partition_metadata=asdict(partitions),
+        channels_last=use_channels_last,
+    )
     checkpoint = torch.load(ckpt_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint.get('ema_state') or checkpoint['model_state'])
-    test_top1, test_topk = evaluate(model, test_loader, device, train_cfg.topk)
+    test_top1, test_topk = evaluate(
+        model, test_loader, device, train_cfg.topk,
+        channels_last=use_channels_last,
+        amp_enabled=amp_enabled, amp_dtype=amp_dtype,
+    )
     checkpoint['heldout_test'] = {'top1': test_top1, 'topk': test_topk, 'k': train_cfg.topk,
         'sample_count': len(partitions.test), 'partition_sha256': partitions.partition_sha256,
         'writer_independence': 'unavailable', 'device_independence': 'unavailable'}
@@ -398,6 +522,10 @@ def main():
                         "(permissive = Tomoe+MakeMeAHanzi; ccbysa = KanjiVG)")
     p.add_argument('--sam', action='store_true',
                    help="use Sharpness-Aware Minimization (slower, opt-in)")
+    p.add_argument('--compile', action='store_true',
+                   help="compile the model with torch.compile(mode='default')")
+    p.add_argument('--no-channels-last', action='store_true',
+                   help="disable channels_last memory format on GPU")
     p.add_argument('--no-cache', action='store_true',
                    help="don't read/write the parsed-stroke cache")
     p.add_argument('--smoke', action='store_true',
@@ -419,7 +547,8 @@ def main():
         train_cfg.warmup_epochs = 1
         train_cfg.early_stop_patience = 99
 
-    train(data_cfg, model_cfg, train_cfg, cache=not args.no_cache)
+    train(data_cfg, model_cfg, train_cfg, cache=not args.no_cache,
+          channels_last=not args.no_channels_last, compile_model=args.compile)
 
 
 if __name__ == '__main__':

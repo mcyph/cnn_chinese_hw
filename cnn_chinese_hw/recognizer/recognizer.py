@@ -56,9 +56,15 @@ def discover_checkpoints():
 class _LoadedModel:
     """One checkpoint: its network, class list and calibration temperature."""
 
-    def __init__(self, path, device, use_ema=True):
+    def __init__(self, path, device, use_ema=True, compile_model=False, onnx_path=None):
         self.path = path
         self.device = torch.device(device)
+        self.use_channels_last = (self.device.type == 'cuda')
+        self._compiled = False
+        self._ort_session = None
+        self._ort_input_name = None
+        self._ort_output_name = None
+
         from iso_tools.inference.artifacts import LoadIdentity
         identity = LoadIdentity(path, 'torch')
         # The checkpoint contains only tensors + plain containers, so it loads
@@ -69,7 +75,12 @@ class _LoadedModel:
         self.data_cfg = DataConfig(**ckpt['data_cfg'])
         model_cfg = ModelConfig(**ckpt['model_cfg'])
 
-        self.model = build_model(model_cfg).to(self.device)
+        model = build_model(model_cfg)
+        if self.use_channels_last:
+            model = model.to(self.device, memory_format=torch.channels_last)
+        else:
+            model = model.to(self.device)
+        self.model = model
         state = ckpt.get('ema_state') if use_ema else None
         self.model.load_state_dict(state or ckpt['model_state'])
         self.model.eval()
@@ -78,16 +89,69 @@ class _LoadedModel:
         self.temperature = float(ckpt.get('temperature', 1.0)) or 1.0
         self.inference_identity = identity.complete(self.model)
 
-    @torch.no_grad()
+        if onnx_path is not None and self.device.type == 'cpu':
+            self._init_onnx_session(onnx_path)
+
+        if compile_model and self._ort_session is None and hasattr(torch, 'compile'):
+            try:
+                self.model = torch.compile(self.model, mode="default")
+                self._compiled = True
+            except (RuntimeError, TypeError, NotImplementedError):
+                self._compiled = False
+
+    def _init_onnx_session(self, onnx_path):
+        if not os.path.exists(onnx_path):
+            return False
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            return False
+        try:
+            session = ort.InferenceSession(onnx_path, providers=['CPUExecutionProvider'])
+            inputs = session.get_inputs()
+            outputs = session.get_outputs()
+            if not inputs or not outputs:
+                return False
+            self._ort_session = session
+            self._ort_input_name = inputs[0].name
+            self._ort_output_name = outputs[0].name
+            return True
+        except Exception:
+            self._ort_session = None
+            return False
+
+    @torch.inference_mode()
+    def _forward_logits(self, x):
+        if self._ort_session is not None:
+            x_np = x.detach().cpu().contiguous().numpy().astype('float32', copy=False)
+            out = self._ort_session.run([self._ort_output_name], {self._ort_input_name: x_np})[0]
+            return torch.from_numpy(out)
+        if self.use_channels_last and x.ndim == 4:
+            x = x.to(self.device, memory_format=torch.channels_last)
+        else:
+            x = x.to(self.device)
+        return self.model(x)
+
+    @torch.inference_mode()
+    def warmup(self, batch_size: int = 1):
+        """Run one dummy forward pass to eliminate cold-start latency."""
+        b = max(1, int(batch_size))
+        channels = getattr(self.data_cfg, 'channels', config.CHANNELS)
+        image_size = getattr(self.data_cfg, 'image_size', config.IMAGE_SIZE)
+        dummy = torch.zeros((b, channels, image_size, image_size), dtype=torch.float32)
+        return self._forward_logits(dummy)
+
+    @torch.inference_mode()
     def probs(self, x):
         """Mean calibrated probability over the (possibly TTA-augmented) batch,
         one value per class in ``self.classes``."""
-        logits = self.model(x.to(self.device))
+        logits = self._forward_logits(x)
         return F.softmax(logits / self.temperature, dim=1).mean(dim=0).cpu()
 
 
 class HandwritingRecognizer:
-    def __init__(self, checkpoint_path=None, device='cpu', use_ema=True):
+    def __init__(self, checkpoint_path=None, device='cpu', use_ema=True,
+                 compile_model: bool = False, onnx_path=None):
         if checkpoint_path is not None:
             paths = [checkpoint_path]
             if not os.path.exists(checkpoint_path):
@@ -100,7 +164,11 @@ class HandwritingRecognizer:
                     _MISSING_MODEL_MSG.format(path=config.CHECKPOINT_PATH))
 
         self.device = torch.device(device)
-        self.models = [_LoadedModel(p, device, use_ema) for p in paths]
+        use_onnx_path = onnx_path if len(paths) == 1 else None
+        self.models = [
+            _LoadedModel(p, device, use_ema, compile_model=compile_model, onnx_path=use_onnx_path)
+            for p in paths
+        ]
 
         # Global vocabulary = union of every model's classes, and, per model, a
         # tensor mapping its local class index -> global vocab index. Lets us
@@ -122,7 +190,30 @@ class HandwritingRecognizer:
         # Inference is single-instance and may be called from request threads.
         self.lock = threading.Lock()
 
-    @torch.no_grad()
+    @torch.inference_mode()
+    def warmup(self, batch_size: int = 1) -> int:
+        """Execute one dummy forward pass per loaded model to avoid cold-start stalls."""
+        b = max(1, int(batch_size))
+        warmed = 0
+        with self.lock:
+            for loaded in self.models:
+                if hasattr(loaded, 'warmup'):
+                    loaded.warmup(batch_size=b)
+                else:
+                    data_cfg = getattr(loaded, 'data_cfg', None)
+                    channels = getattr(data_cfg, 'channels', config.CHANNELS)
+                    image_size = getattr(data_cfg, 'image_size', config.IMAGE_SIZE)
+                    dev = torch.device(getattr(loaded, 'device', self.device))
+                    dummy = torch.zeros((b, channels, image_size, image_size), dtype=torch.float32)
+                    if dev.type == 'cuda':
+                        dummy = dummy.to(dev, memory_format=torch.channels_last)
+                    else:
+                        dummy = dummy.to(dev)
+                    loaded.model(dummy)
+                warmed += 1
+        return warmed
+
+    @torch.inference_mode()
     def infer_logits(self, strokes_list):
         """Native per-checkpoint logits, before temperature scaling or ensembling.
 
@@ -140,7 +231,7 @@ class HandwritingRecognizer:
                 if size not in renders:
                     renders[size] = self._encode(aug, size, do_augment=False)
                 name = f"logits_{index}"
-                values = loaded.model(renders[size].to(loaded.device))[0].float().cpu().numpy()
+                values = loaded._forward_logits(renders[size])[0].float().cpu().numpy()
                 arrays[name] = values
                 specs.append(tensor_spec(name, values, ("vocabulary",), "native_logits"))
                 models.append(ClassifierModel(loaded.inference_identity,
@@ -157,7 +248,7 @@ class HandwritingRecognizer:
         x = torch.from_numpy(rastered).permute(2, 0, 1).float().div_(255.0)
         return x.unsqueeze(0)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def get_candidates_list(self, strokes_list, n_cands=20, tta=0):
         """Rank character candidates for a set of online strokes.
 
