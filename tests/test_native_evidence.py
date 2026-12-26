@@ -40,7 +40,7 @@ def test_handwriting_scores_and_disagreement_preserve_truncated_mass():
 
 
 def test_selection_calibration_test_separate_character_variants_and_training_duplicates():
-    rows = [(label, [[(label * 10, 0), (label * 10 + 1, 1)]], False) for label in range(20)]
+    rows = [(label, [[(label * 10, 0), (label * 10 + 10, 10 + label), (label * 10 + 20, 40)]], False) for label in range(20)]
     rows += [rows[3], rows[7]]
     result = split_calibration_samples([rows[0]], rows, seed=4)
     assert result.excluded_training_duplicates == (0,)
