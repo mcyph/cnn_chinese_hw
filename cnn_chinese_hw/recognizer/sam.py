@@ -49,22 +49,30 @@ class SAM(torch.optim.Optimizer):
     def second_step(self, zero_grad=False):
         for group in self.param_groups:
             for p in group["params"]:
-                if p.grad is None:
-                    continue
-                p.data = self.state[p]["old_p"]  # back to the original point
-        self.base_optimizer.step()               # real descent step
+                old_p = self.state[p].pop("old_p", None)
+                if old_p is not None:
+                    p.copy_(old_p)  # back to the original point in-place
+        self.base_optimizer.step()  # real descent step
         if zero_grad:
             self.zero_grad()
 
     def _grad_norm(self):
-        shared_device = self.param_groups[0]["params"][0].device
-        norm = torch.norm(torch.stack([
-            ((torch.abs(p) if group["adaptive"] else 1.0) * p.grad).norm(p=2).to(shared_device)
-            for group in self.param_groups
-            for p in group["params"]
-            if p.grad is not None
-        ]), p=2)
-        return norm
+        shared_device = None
+        grads = []
+        for group in self.param_groups:
+            for p in group["params"]:
+                if shared_device is None:
+                    shared_device = p.device
+                if p.grad is None:
+                    continue
+                grads.append(
+                    ((torch.abs(p) if group["adaptive"] else 1.0) * p.grad)
+                    .norm(p=2)
+                    .to(shared_device)
+                )
+        if not grads:
+            return torch.zeros((), device=shared_device)
+        return torch.norm(torch.stack(grads), p=2)
 
 
 def disable_running_stats(model):
@@ -73,7 +81,8 @@ def disable_running_stats(model):
     import torch.nn as nn
     for m in model.modules():
         if isinstance(m, nn.modules.batchnorm._BatchNorm):
-            m.backup_momentum = m.momentum
+            if not hasattr(m, "backup_momentum"):
+                m.backup_momentum = m.momentum
             m.momentum = 0.0
 
 
@@ -82,3 +91,4 @@ def enable_running_stats(model):
     for m in model.modules():
         if isinstance(m, nn.modules.batchnorm._BatchNorm) and hasattr(m, "backup_momentum"):
             m.momentum = m.backup_momentum
+            del m.backup_momentum

@@ -26,17 +26,20 @@ def _model(path):
     with _LOCK:
         if path in _LOADED:
             return _LOADED[path]
-        model = None
-        if Path(path).is_file():
-            import torch
-            from .model import StrokeOutlineModel
+        if not Path(path).is_file():
+            # Do not cache missing-file None so a checkpoint installed later
+            # is picked up without restarting the process.
+            return None
+        import torch
+        from .model import StrokeOutlineModel
 
-            checkpoint = torch.load(path, map_location='cpu', weights_only=False)
-            if checkpoint.get('n') == R.N:
-                model = StrokeOutlineModel()
-                model.load_state_dict(checkpoint['state_dict'])
-                model.eval()
-        _LOADED[path] = model
+        checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+        model = None
+        if checkpoint.get('n') == R.N:
+            model = StrokeOutlineModel()
+            model.load_state_dict(checkpoint['state_dict'])
+            model.eval()
+            _LOADED[path] = model
         return model
 
 
@@ -46,12 +49,13 @@ def predict(tomoe_strokes, path):
     from .model import MAX_STROKES
 
     model = _model(str(path))
-    if model is None or not tomoe_strokes or len(tomoe_strokes) > MAX_STROKES:
+    non_empty = [s for s in tomoe_strokes if s] if tomoe_strokes else []
+    if model is None or not non_empty or len(non_empty) > MAX_STROKES:
         return None
     import torch
 
-    inputs = torch.from_numpy(np.stack([tomoe_input(s) for s in tomoe_strokes]).astype(np.float32))[None]
-    mask = torch.ones(1, len(tomoe_strokes), dtype=torch.bool)
+    inputs = torch.from_numpy(np.stack([tomoe_input(s) for s in non_empty]).astype(np.float32))[None]
+    mask = torch.ones(1, len(non_empty), dtype=torch.bool)
     with _LOCK, torch.inference_mode():
         centre, left, right = model(inputs, mask)
     return centre[0].numpy() * 1024, left[0].numpy() * 1024, right[0].numpy() * 1024
@@ -60,8 +64,10 @@ def predict(tomoe_strokes, path):
 def generated_strokes(tomoe_strokes, variant, path, cache_key=None):
     """Display payload for ``tomoe_strokes``; cached per ``cache_key`` (e.g. the character)."""
     key = (cache_key, variant, str(path)) if cache_key is not None else None
-    if key is not None and key in _CACHE:
-        return _CACHE[key]
+    if key is not None:
+        with _LOCK:
+            if key in _CACHE:
+                return _CACHE[key]
     result = _generate(tomoe_strokes, variant, path)
     if key is not None:
         with _LOCK:

@@ -243,14 +243,32 @@ def _encode_outline_py(ring, median, cos_ts, max_ray):
     e_in = _point_in_ring_py(ring, float(median[m - 1, 0]), float(median[m - 1, 1]))
     e_hit = _ray_hit_py(ring, float(median[m - 1, 0]), float(median[m - 1, 1]), ex, ey, e_in, max_ray)
 
-    spine = np.empty((m + 2, 2), dtype=np.float64)
-    spine[0, 0] = float(median[0, 0]) + sx * s_hit
-    spine[0, 1] = float(median[0, 1]) + sy * s_hit
-    for i in range(m):
-        spine[i + 1, 0] = float(median[i, 0])
-        spine[i + 1, 1] = float(median[i, 1])
-    spine[m + 1, 0] = float(median[m - 1, 0]) + ex * e_hit
-    spine[m + 1, 1] = float(median[m - 1, 1]) + ey * e_hit
+    ext0_x = float(median[0, 0]) + sx * s_hit
+    ext0_y = float(median[0, 1]) + sy * s_hit
+    ext1_x = float(median[m - 1, 0]) + ex * e_hit
+    ext1_y = float(median[m - 1, 1]) + ey * e_hit
+
+    start_idx = 0
+    if (not s_in) and s_hit < 0.0:
+        while start_idx < m and not _point_in_ring_py(ring, float(median[start_idx, 0]), float(median[start_idx, 1])):
+            start_idx += 1
+
+    end_excl = m
+    if (not e_in) and e_hit < 0.0:
+        while end_excl > start_idx and not _point_in_ring_py(ring, float(median[end_excl - 1, 0]), float(median[end_excl - 1, 1])):
+            end_excl -= 1
+
+    mid_count = end_excl - start_idx
+    if mid_count < 0:
+        mid_count = 0
+    spine = np.empty((mid_count + 2, 2), dtype=np.float64)
+    spine[0, 0] = ext0_x
+    spine[0, 1] = ext0_y
+    for i in range(mid_count):
+        spine[i + 1, 0] = float(median[start_idx + i, 0])
+        spine[i + 1, 1] = float(median[start_idx + i, 1])
+    spine[mid_count + 1, 0] = ext1_x
+    spine[mid_count + 1, 1] = ext1_y
 
     centre = _resample_py(spine, cos_ts)
     tangents = _tangents_py(centre)
@@ -475,14 +493,32 @@ if HAVE_NUMBA:
         e_in = _point_in_ring_nb(ring, median[m - 1, 0], median[m - 1, 1])
         e_hit = _ray_hit_nb(ring, median[m - 1, 0], median[m - 1, 1], ex, ey, e_in, max_ray)
 
-        spine = np.empty((m + 2, 2), dtype=np.float64)
-        spine[0, 0] = median[0, 0] + sx * s_hit
-        spine[0, 1] = median[0, 1] + sy * s_hit
-        for i in range(m):
-            spine[i + 1, 0] = median[i, 0]
-            spine[i + 1, 1] = median[i, 1]
-        spine[m + 1, 0] = median[m - 1, 0] + ex * e_hit
-        spine[m + 1, 1] = median[m - 1, 1] + ey * e_hit
+        ext0_x = median[0, 0] + sx * s_hit
+        ext0_y = median[0, 1] + sy * s_hit
+        ext1_x = median[m - 1, 0] + ex * e_hit
+        ext1_y = median[m - 1, 1] + ey * e_hit
+
+        start_idx = 0
+        if (not s_in) and s_hit < 0.0:
+            while start_idx < m and not _point_in_ring_nb(ring, median[start_idx, 0], median[start_idx, 1]):
+                start_idx += 1
+
+        end_excl = m
+        if (not e_in) and e_hit < 0.0:
+            while end_excl > start_idx and not _point_in_ring_nb(ring, median[end_excl - 1, 0], median[end_excl - 1, 1]):
+                end_excl -= 1
+
+        mid_count = end_excl - start_idx
+        if mid_count < 0:
+            mid_count = 0
+        spine = np.empty((mid_count + 2, 2), dtype=np.float64)
+        spine[0, 0] = ext0_x
+        spine[0, 1] = ext0_y
+        for i in range(mid_count):
+            spine[i + 1, 0] = median[start_idx + i, 0]
+            spine[i + 1, 1] = median[start_idx + i, 1]
+        spine[mid_count + 1, 0] = ext1_x
+        spine[mid_count + 1, 1] = ext1_y
 
         centre = _resample_nb(spine, cos_ts)
         tangents = _tangents_nb(centre)
@@ -520,15 +556,40 @@ def resample(points, ts):
 
 def outline_polygon(d, samples_per_segment=8):
     """An SVG outline (font coordinates) as a screen-coordinate polygon."""
-    pts = []
+    rings = []
+    current = []
     for segment in parse_path(d):
         if isinstance(segment, Move):
+            if len(current) >= 3:
+                rings.append(current)
+            current = []
             continue
         for i in range(samples_per_segment):
             z = segment.point(i / samples_per_segment)
-            pts.append((z.real, 900 - z.imag))
-    poly = Polygon(pts)
-    return poly if poly.is_valid else make_valid(poly)
+            current.append((z.real, 900 - z.imag))
+    if len(current) >= 3:
+        rings.append(current)
+    if not rings:
+        return Polygon()
+    polys = []
+    for ring in rings:
+        p = Polygon(ring)
+        if not p.is_valid:
+            p = make_valid(p)
+        if not p.is_empty:
+            polys.append(p)
+    if not polys:
+        return Polygon()
+    if len(polys) == 1:
+        return polys[0]
+    polys.sort(key=lambda p: p.area, reverse=True)
+    merged = polys[0]
+    for p in polys[1:]:
+        if merged.contains(p.representative_point()):
+            merged = merged.symmetric_difference(p)
+        else:
+            merged = merged.union(p)
+    return merged if merged.is_valid else make_valid(merged)
 
 
 def _tangents(c):
@@ -575,7 +636,8 @@ def encode(d, median_font):
     if poly.is_empty:
         return np.zeros((N, 2), dtype=np.float64), np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64)
     median = np.array([(x, 900 - y) for x, y in median_font], dtype=np.float64) if len(median_font) else np.empty((0, 2), dtype=np.float64)
-    if len(median) <= 1 or not np.all(np.isfinite(median)) or np.allclose(median[0], median[-1]):
+    arc_len = float(np.linalg.norm(np.diff(median, axis=0), axis=1).sum()) if len(median) > 1 else 0.0
+    if len(median) <= 1 or not np.all(np.isfinite(median)) or arc_len <= 1e-6:
         c = poly.centroid
         median = np.array([[c.x - 1, c.y], [c.x + 1, c.y]], dtype=np.float64)
 
@@ -589,11 +651,24 @@ def encode(d, median_font):
     end_dir = median[-1] - median[-2]
     start_dir /= np.linalg.norm(start_dir) or 1
     end_dir /= np.linalg.norm(end_dir) or 1
-    ext = []
-    for p, v in ((median[0], start_dir), (median[-1], end_dir)):
-        inside = poly.contains(Point(p))
-        ext.append(p + v * _hit(poly, p, v, inside))
-    spine = np.vstack([ext[0], median, ext[1]])
+    s_in = poly.contains(Point(median[0]))
+    s_hit = _hit(poly, median[0], start_dir, s_in)
+    e_in = poly.contains(Point(median[-1]))
+    e_hit = _hit(poly, median[-1], end_dir, e_in)
+    ext0 = median[0] + start_dir * s_hit
+    ext1 = median[-1] + end_dir * e_hit
+    start_idx = 0
+    if (not s_in) and s_hit < 0.0:
+        while start_idx < len(median) and not poly.contains(Point(median[start_idx])):
+            start_idx += 1
+    end_excl = len(median)
+    if (not e_in) and e_hit < 0.0:
+        while end_excl > start_idx and not poly.contains(Point(median[end_excl - 1])):
+            end_excl -= 1
+    if end_excl > start_idx:
+        spine = np.vstack([ext0, median[start_idx:end_excl], ext1])
+    else:
+        spine = np.vstack([ext0, ext1])
     centre = resample(spine, cos_ts)
     tangents = _tangents(centre)
     normals = np.stack([-tangents[:, 1], tangents[:, 0]], axis=1)

@@ -115,6 +115,8 @@ class _LoadedModel:
             self._ort_session = session
             self._ort_input_name = inputs[0].name
             self._ort_output_name = outputs[0].name
+            # Release PyTorch weights once the ORT session takes over serving.
+            self.model = None
             return True
         except Exception:
             self._ort_session = None
@@ -164,10 +166,24 @@ class HandwritingRecognizer:
                     _MISSING_MODEL_MSG.format(path=config.CHECKPOINT_PATH))
 
         self.device = torch.device(device)
-        use_onnx_path = onnx_path if len(paths) == 1 else None
+
+        def _onnx_for(idx, pt_path):
+            if isinstance(onnx_path, dict):
+                return onnx_path.get(pt_path)
+            if isinstance(onnx_path, (list, tuple)):
+                return onnx_path[idx] if idx < len(onnx_path) else None
+            if onnx_path is not None:
+                return onnx_path if len(paths) == 1 else None
+            if pt_path.endswith('.pt'):
+                sibling = pt_path[:-3] + '.onnx'
+                if os.path.exists(sibling):
+                    return sibling
+            return None
+
         self.models = [
-            _LoadedModel(p, device, use_ema, compile_model=compile_model, onnx_path=use_onnx_path)
-            for p in paths
+            _LoadedModel(p, device, use_ema, compile_model=compile_model,
+                         onnx_path=_onnx_for(i, p))
+            for i, p in enumerate(paths)
         ]
 
         # Global vocabulary = union of every model's classes, and, per model, a
@@ -223,6 +239,7 @@ class HandwritingRecognizer:
         from iso_tools.inference.arrays import TensorOutput, tensor_spec
         from iso_tools.inference.types import ClassifierEvidence, ClassifierModel, Vocabulary, identity
         arrays, specs, models = {}, [], []
+        strokes_list = [s for s in strokes_list if s]
         aug = HWStrokesAugmenter(strokes_list, find_vertices=True)
         renders = {}
         with self.lock:
@@ -264,22 +281,28 @@ class HandwritingRecognizer:
                  Use ``chr(ordinal)`` to get the character. With multiple models
                  the score is the mean of their calibrated probabilities.
         """
-        # All models share the same input geometry (config.IMAGE_SIZE), so the
-        # raster is built once and fed to each model.
-        image_size = self.models[0].data_cfg.image_size
+        strokes_list = [s for s in strokes_list if s]
+        if not strokes_list:
+            return []
         aug = HWStrokesAugmenter(strokes_list, find_vertices=True)
-        batch = [self._encode(aug, image_size, do_augment=False)]
-        batch += [self._encode(aug, image_size, do_augment=True)
-                  for _ in range(max(tta, 0))]
-        x = torch.cat(batch, dim=0)
+        renders = {}
 
         acc = torch.zeros(len(self.vocab))
+        counts = torch.zeros(len(self.vocab))
         with self.lock:
             for m in self.models:
-                acc.index_add_(0, m.global_idx, m.probs(x))
-        # Divide by model count: each model's mass is 1, so the union still sums
-        # to 1 and single-model behaviour is unchanged.
-        acc /= len(self.models)
+                size = m.data_cfg.image_size
+                if size not in renders:
+                    batch = [self._encode(aug, size, do_augment=False)]
+                    batch += [self._encode(aug, size, do_augment=True)
+                              for _ in range(max(tta, 0))]
+                    renders[size] = torch.cat(batch, dim=0)
+                acc.index_add_(0, m.global_idx, m.probs(renders[size]))
+                counts.index_add_(0, m.global_idx,
+                                  torch.ones_like(m.global_idx, dtype=counts.dtype))
+        # Divide each class by the number of models covering it so classes
+        # present in only one checkpoint are not halved.
+        acc /= counts.clamp_min(1.0)
 
         n = min(n_cands, acc.numel())
         scores, idx = torch.topk(acc, n)

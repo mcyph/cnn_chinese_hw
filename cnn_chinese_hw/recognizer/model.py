@@ -89,8 +89,8 @@ class GRN(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        gx = torch.norm(x, p=2, dim=(2, 3), keepdim=True)        # (N, C, 1, 1)
-        nx = gx / (gx.mean(dim=1, keepdim=True) + self.eps)      # channel competition
+        gx = torch.norm(x.float(), p=2, dim=(2, 3), keepdim=True)     # (N, C, 1, 1)
+        nx = (gx / (gx.mean(dim=1, keepdim=True) + self.eps)).to(x.dtype)  # channel competition
         return self.gamma * (x * nx) + self.beta + x
 
 

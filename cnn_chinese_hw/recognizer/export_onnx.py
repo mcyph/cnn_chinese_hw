@@ -27,7 +27,7 @@ def export(checkpoint_path=None, onnx_path=None, use_ema=True, quantize=False):
     checkpoint_path = checkpoint_path or config.CHECKPOINT_PATH
     onnx_path = onnx_path or config.ONNX_PATH
 
-    ckpt = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
     data_cfg = DataConfig(**ckpt['data_cfg'])
     model_cfg = ModelConfig(**ckpt['model_cfg'])
 
@@ -40,10 +40,11 @@ def export(checkpoint_path=None, onnx_path=None, use_ema=True, quantize=False):
     # Prefer the modern TorchDynamo-based exporter (the legacy TorchScript path
     # is deprecated in recent PyTorch); fall back if it is unavailable.
     try:
+        dynamic_shapes = {"x": {0: torch.export.Dim("batch", min=1)}}
         torch.onnx.export(
             model, (dummy,), onnx_path,
             input_names=['directmap'], output_names=['logits'],
-            dynamic_axes={'directmap': {0: 'batch'}, 'logits': {0: 'batch'}},
+            dynamic_shapes=dynamic_shapes,
             opset_version=17, dynamo=True,
         )
     except Exception as e:
@@ -60,6 +61,17 @@ def export(checkpoint_path=None, onnx_path=None, use_ema=True, quantize=False):
     with open(classes_path, 'w') as f:
         json.dump([int(o) for o in ckpt['classes']], f)
     print(f"Wrote class map -> {classes_path}")
+
+    meta_path = onnx_path.replace('.onnx', '.meta.json')
+    meta = {
+        'temperature': float(ckpt.get('temperature', 1.0)) or 1.0,
+        'image_size': int(data_cfg.image_size),
+        'channels': int(data_cfg.channels),
+        'num_classes': int(len(ckpt['classes'])),
+    }
+    with open(meta_path, 'w') as f:
+        json.dump(meta, f, indent=2)
+    print(f"Wrote metadata sidecar -> {meta_path}")
 
     if quantize:
         try:

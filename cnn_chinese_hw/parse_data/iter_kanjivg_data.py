@@ -30,26 +30,23 @@ def iter_kanjivg_data(path=f'{get_package_dir()}/'
                 path_list = _get_L_path(path)
                 strokes_list.append(path_list)
 
-    yield hex_ord, strokes_list
+    if hex_ord is not None:
+        yield hex_ord, strokes_list
 
 
-def _get_L_path(path):
-    """
-    Strictly speaking, these are cubic bezier curves,
-    but I think it might be good enough to just use
-    the control points
-    """
+def _get_L_path(path, samples_per_segment=6):
+    """Sample on-curve points along cubic Bezier segments of a KanjiVG path."""
     out_list = []
     for i_path in path:
         if isinstance(i_path, Move):
             pass
         elif isinstance(i_path, CubicBezier):
-            out_list.extend((
-                (i_path.start.real, i_path.start.imag),
-                (i_path.control1.real, i_path.control1.imag),
-                (i_path.control2.real, i_path.control2.imag),
-                (i_path.end.real, i_path.end.imag)
-            ))
+            if not out_list:
+                pt = i_path.point(0.0)
+                out_list.append((pt.real, pt.imag))
+            for k in range(1, samples_per_segment + 1):
+                pt = i_path.point(k / samples_per_segment)
+                out_list.append((pt.real, pt.imag))
         else:
             raise Exception("Unsupported:", i_path)
     return out_list

@@ -37,7 +37,7 @@ class StrokeOutlineModel(nn.Module):
         b, s = inputs.shape[:2]
         deltas = torch.diff(inputs, dim=2, prepend=inputs[:, :, :1])
         x = self.embed(torch.cat([inputs, deltas], dim=-1).reshape(b, s, -1))
-        x = x + self.order(torch.arange(s, device=inputs.device))[None]
+        x = x + self.order(torch.arange(s, device=inputs.device).clamp(max=MAX_STROKES - 1))[None]
         x = x + self.count(mask.sum(1).clamp(max=MAX_STROKES))[:, None]
         x = self.norm(self.encoder(x, src_key_padding_mask=~mask))
         centre = inputs + self.centre(x).reshape(b, s, N, 2)

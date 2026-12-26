@@ -12,8 +12,30 @@ from pydantic.dataclasses import dataclass
 from iso_tools.inference.types import CONTRACT
 
 
+def _canonical_geometry(strokes):
+    pts = [(float(x), float(y)) for stroke in strokes for x, y in stroke]
+    if not pts:
+        return []
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    dx = max_x - min_x
+    dy = max_y - min_y
+    sx = (1000.0 / dx) if dx > 0.0 else 0.0
+    sy = (1000.0 / dy) if dy > 0.0 else 0.0
+    return [
+        [
+            [round((float(x) - min_x) * sx, 6) + 0.0,
+             round((float(y) - min_y) * sy, 6) + 0.0]
+            for x, y in stroke
+        ]
+        for stroke in strokes
+    ]
+
+
 def geometry_hash(strokes) -> str:
-    geometry = [[[round(float(x), 6), round(float(y), 6)] for x, y in stroke] for stroke in strokes]
+    geometry = _canonical_geometry(strokes)
     return hashlib.sha256(json.dumps(geometry, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 

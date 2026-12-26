@@ -209,7 +209,7 @@ class PrefetchedBatchIterator:
 def loss_fn(pred, mask, centre, left, right):
     pc, pl, pr = pred
     m = mask[..., None].float()
-    n = m.sum() * R.N
+    n = (m.sum() * R.N).clamp_min(1.0)
     l_centre = ((pc - centre).abs().sum(-1) * m).sum() / n
     l_width = (((pl - left).abs() + (pr - right).abs()) * m).sum() / n
     return (l_centre + l_width) * 1024, l_centre * 1024, l_width * 1024
@@ -234,8 +234,14 @@ def baseline_polygons(g):
     return out
 
 
+def _raster_iou(a: np.ndarray, b: np.ndarray) -> float:
+    union = np.logical_or(a, b).sum()
+    return float(np.logical_and(a, b).sum() / union) if union else 1.0
+
+
 @torch.inference_mode()
-def evaluate(model, glyphs, device, amp_enabled=False, amp_dtype=torch.bfloat16):
+def evaluate(model, glyphs, device, amp_enabled=False, amp_dtype=torch.bfloat16,
+             eval_cache=None):
     model.eval()
     dev = torch.device(device)
     ious, base = [], []
@@ -249,12 +255,23 @@ def evaluate(model, glyphs, device, amp_enabled=False, amp_dtype=torch.bfloat16)
         pc, pl, pr = (p.float().cpu().numpy() for p in pred)
         for j, g in enumerate(chunk):
             k = len(g['inputs'])
-            truth = glyph_polygons(g['centre'], g['left'], g['right'])
-            ious.append(R.glyph_iou(truth, glyph_polygons(pc[j, :k], pl[j, :k], pr[j, :k])))
-            base.append(R.glyph_iou(truth, baseline_polygons(g)))
+            cache_key = i + j
+            cached = eval_cache.get(cache_key) if eval_cache is not None else None
+            if cached is None:
+                truth_raster = R.raster(glyph_polygons(g['centre'], g['left'], g['right']))
+                base_iou = _raster_iou(truth_raster, R.raster(baseline_polygons(g)))
+                cached = (truth_raster, base_iou)
+                if eval_cache is not None:
+                    eval_cache[cache_key] = cached
+            truth_raster, base_iou = cached
+            pred_raster = R.raster(glyph_polygons(pc[j, :k], pl[j, :k], pr[j, :k]))
+            ious.append(_raster_iou(truth_raster, pred_raster))
+            base.append(base_iou)
     model.train()
-    return {'loss_em': loss_sum.item() / max(len(glyphs), 1), 'iou': float(np.mean(ious)),
-            'baseline_iou': float(np.mean(base)), 'iou_p10': float(np.percentile(ious, 10))}
+    return {'loss_em': loss_sum.item() / max(len(glyphs), 1),
+            'iou': float(np.mean(ious)) if ious else 0.0,
+            'baseline_iou': float(np.mean(base)) if base else 0.0,
+            'iou_p10': float(np.percentile(ious, 10)) if ious else 0.0}
 
 
 def main():
@@ -294,8 +311,8 @@ def main():
     train_model = model
     if args.compile and hasattr(torch, 'compile'):
         try:
-            train_model = torch.compile(model, mode="default")
-            print("compiled StrokeOutlineModel with torch.compile(mode='default')", flush=True)
+            train_model = torch.compile(model, dynamic=True)
+            print("compiled StrokeOutlineModel with torch.compile(dynamic=True)", flush=True)
         except (RuntimeError, TypeError, NotImplementedError) as exc:
             print(f"torch.compile unavailable ({exc}); continuing eager", flush=True)
             train_model = model
@@ -304,24 +321,53 @@ def main():
     amp_enabled, amp_dtype, use_scaler = _select_amp(dev, enabled=not args.no_amp)
     scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
 
-    per_epoch = len(train) + (int(len(train) * args.synthetic_ratio) if synth else 0)
-    steps = args.epochs * math.ceil(per_epoch / args.batch)
+    if args.epochs <= 0:
+        print("epochs <= 0; nothing to train.", flush=True)
+        return
+
+    n_synth = min(len(synth), int(len(train) * args.synthetic_ratio)) if synth else 0
+    per_epoch = len(train) + n_synth
+    steps = max(1, args.epochs * math.ceil(per_epoch / max(args.batch, 1)))
     warm = min(1000, max(1, steps // 10))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min(1, (s + 1) / warm) * 0.5 * (1 + math.cos(math.pi * min(1, s / steps))))
+
+    def _materialize_batch(items):
+        out = []
+        for kind, payload in items:
+            if kind == 'real':
+                out.append(payload)
+            else:
+                idx, sample_seed = payload
+                out.append(S.sample(synth[idx], np.random.default_rng(sample_seed)))
+        return out
+
+    val_cache = {}
+    test_cache = {}
     best, history, t0 = None, [], time.time()
     for epoch in range(1, args.epochs + 1):
-        epoch_set = list(train)
-        if synth:
-            picks = rng.choice(len(synth), min(len(synth), per_epoch - len(train)), replace=False)
-            epoch_set += [S.sample(synth[i], rng) for i in picks]
-        # Similar stroke counts per batch keep padding low.
-        order = sorted(range(len(epoch_set)), key=lambda i: len(epoch_set[i]['inputs']) + random.random() * 4)
-        batch_lists = [[epoch_set[i] for i in order[j:j + args.batch]] for j in range(0, len(order), args.batch)]
+        epoch_specs = [('real', g) for g in train]
+        if n_synth > 0:
+            picks = rng.choice(len(synth), n_synth, replace=False)
+            seeds = rng.integers(0, 1 << 62, size=n_synth)
+            epoch_specs += [('synth', (int(idx), int(sd))) for idx, sd in zip(picks, seeds)]
+        # Similar stroke counts per batch keep padding low without running
+        # S.sample() on the main thread.
+        order = sorted(
+            range(len(epoch_specs)),
+            key=lambda i: (
+                len(epoch_specs[i][1]['inputs'])
+                if epoch_specs[i][0] == 'real'
+                else len(synth[epoch_specs[i][1][0]]['medians'])
+            ) + random.random() * 4,
+        )
+        batch_lists = [[epoch_specs[i] for i in order[j:j + args.batch]]
+                       for j in range(0, len(order), args.batch)]
         random.shuffle(batch_lists)
         loader = PrefetchedBatchIterator(
             batch_lists, dev, jitter=0.004,
             num_workers=args.workers, prefetch=args.prefetch,
+            materialize_fn=_materialize_batch,
         )
         total_loss = torch.zeros((), device=dev, dtype=torch.float32)
         for n_items, (inputs, mask, centre, left, right) in loader:
@@ -341,15 +387,25 @@ def main():
             sched.step()
             total_loss += loss.detach().float() * n_items
         if epoch % 20 == 0 or epoch == args.epochs:
-            metrics = evaluate(train_model, val, dev, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
-            history.append({'epoch': epoch, 'train_loss_em': total_loss.item() / max(len(epoch_set), 1), **metrics})
+            metrics = evaluate(
+                train_model, val, dev,
+                amp_enabled=amp_enabled, amp_dtype=amp_dtype, eval_cache=val_cache,
+            )
+            history.append({'epoch': epoch, 'train_loss_em': total_loss.item() / max(len(epoch_specs), 1), **metrics})
             print(json.dumps(history[-1]), f'{time.time() - t0:.0f}s', flush=True)
             if best is None or metrics['iou'] > best[0]:
                 best = (metrics['iou'], {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, epoch)
+    if best is None:
+        print("No evaluation checkpoint recorded; skipping save.", flush=True)
+        return
     model.load_state_dict(best[1])
-    test_metrics = evaluate(model, test, dev, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
+    test_metrics = evaluate(
+        model, test, dev,
+        amp_enabled=amp_enabled, amp_dtype=amp_dtype, eval_cache=test_cache,
+    )
     print('best epoch', best[2], 'test', json.dumps(test_metrics), flush=True)
-    data_hash = hashlib.sha256(open(D.CACHE, 'rb').read()).hexdigest()
+    with open(D.CACHE, 'rb') as f:
+        data_hash = hashlib.sha256(f.read()).hexdigest()
     torch.save({'state_dict': best[1], 'epoch': best[2], 'val': history, 'test': test_metrics,
                 'pairs_sha256': data_hash, 'args': vars(args), 'n': R.N}, args.out)
     print('saved', args.out)

@@ -287,18 +287,27 @@ class HWStrokesAugmenter:
         )
         return qx, qy
 
-    def strokes_rotated(self, strokes):
-        """
+    def strokes_rotated(self, strokes, rotate_deg=None):
+        """Rotate all strokes together around the canonical character centre.
 
         :param strokes:
+        :param rotate_deg: optional explicit rotation angle in radians
         :return:
         """
         # Note that I'm assuming more people will be right handed than
         # left, and thus will be more likely to rotate to the right.
-        rotate_deg = random.uniform(-0.2, 0.5)
+        if rotate_deg is None:
+            rotate_deg = random.uniform(-0.2, 0.5)
+        origin = (500.0, 500.0)
         out_strokes = []
         for points in strokes:
-            out_strokes.append(self.__points_rotated(points, rotate_deg))
+            if not points:
+                out_strokes.append([])
+                continue
+            out_strokes.append([
+                self.__get_rotated(origin, point, rotate_deg)
+                for point in points
+            ])
         return out_strokes
 
     def __points_rotated(self, points, rotate_deg=None):
@@ -307,6 +316,8 @@ class HWStrokesAugmenter:
         :param points:
         :return:
         """
+        if not points:
+            return []
         out_points = []
         origin = self.__get_mid_coord(points)
         for point in points:
@@ -323,6 +334,8 @@ class HWStrokesAugmenter:
         :param points:
         :return:
         """
+        if not points:
+            return []
         xmid, ymid = self.__get_mid_coord(points)
         scale_by_x = random.uniform(0.8, 1.2)
         scale_by_y = random.uniform(0.8, 1.2)

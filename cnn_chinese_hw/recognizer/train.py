@@ -34,7 +34,7 @@ import random
 import argparse
 import numpy as np
 import torch.nn as nn
-from torch.utils.data import DataLoader, WeightedRandomSampler, Subset
+from torch.utils.data import DataLoader, WeightedRandomSampler, Subset, TensorDataset
 
 from cnn_chinese_hw.recognizer import config
 from cnn_chinese_hw.recognizer.model import build_model
@@ -160,6 +160,44 @@ class ModelEMA:
                 ema_p.copy_(p_det)
 
 
+def _split_param_groups(model, weight_decay: float):
+    """Apply zero weight decay to 1D/BN/norm/bias/GRN parameters."""
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if (
+            p.ndim <= 1
+            or name.endswith('.bias')
+            or '.bn' in name
+            or 'norm' in name.lower()
+            or '.grn.' in name
+        ):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    groups = []
+    if decay:
+        groups.append({'params': decay, 'weight_decay': weight_decay})
+    if no_decay:
+        groups.append({'params': no_decay, 'weight_decay': 0.0})
+    return groups
+
+
+def _prerender_dataset(ds):
+    """Materialize a deterministic dataset (e.g. val_ds) into RAM."""
+    n = len(ds)
+    if n == 0:
+        return ds
+    xs = torch.empty((n, ds.cfg.channels, ds.cfg.image_size, ds.cfg.image_size), dtype=torch.float32)
+    ys = torch.empty(n, dtype=torch.long)
+    for idx in range(n):
+        x, y = ds[idx]
+        xs[idx] = x
+        ys[idx] = y
+    return TensorDataset(xs, ys)
+
+
 def _adamw_supports_fused(device: str) -> bool:
     if device != 'cuda' or getattr(torch.version, 'hip', None) is not None:
         return False
@@ -283,18 +321,20 @@ def calibrate_checkpoint(path, val_loader, device, *, partition_metadata=None,
     logits = torch.cat(logits_all)
     labels = torch.cat(labels_all)
 
-    T = torch.nn.Parameter(torch.ones(1))
-    optimizer = torch.optim.LBFGS([T], lr=0.01, max_iter=100)
+    log_T = torch.nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.LBFGS(
+        [log_T], lr=0.1, max_iter=100, line_search_fn="strong_wolfe"
+    )
     nll = torch.nn.CrossEntropyLoss()
 
     def closure():
         optimizer.zero_grad()
-        loss = nll(logits / T.clamp_min(1e-3), labels)
+        loss = nll(logits / log_T.exp().clamp(1e-3, 100.0), labels)
         loss.backward()
         return loss
 
     optimizer.step(closure)
-    t = float(T.detach().clamp_min(1e-3))
+    t = float(log_T.detach().exp().clamp(1e-3, 100.0))
     ckpt['temperature'] = t
     ckpt['temperature_calibration'] = {
         'method': 'temperature_nll',
@@ -335,6 +375,7 @@ def train(data_cfg, model_cfg, train_cfg, cache=True,
 
     pin = (device == 'cuda')
     persist = data_cfg.num_workers > 0
+    val_ram_ds = _prerender_dataset(val_ds)
     train_loader = DataLoader(
         train_ds, batch_size=train_cfg.batch_size, shuffle=shuffle,
         sampler=sampler, num_workers=data_cfg.num_workers,
@@ -343,18 +384,16 @@ def train(data_cfg, model_cfg, train_cfg, cache=True,
         worker_init_fn=_worker_init_fn, generator=generator,
     )
     val_loader = DataLoader(
-        Subset(val_ds, partitions.selection), batch_size=train_cfg.batch_size, shuffle=False,
-        num_workers=data_cfg.num_workers, pin_memory=pin, persistent_workers=persist,
+        Subset(val_ram_ds, partitions.selection), batch_size=train_cfg.batch_size,
+        shuffle=False, num_workers=0, pin_memory=pin, persistent_workers=False,
     )
     calibration_loader = DataLoader(
-        Subset(val_ds, partitions.calibration), batch_size=train_cfg.batch_size,
-        shuffle=False, num_workers=data_cfg.num_workers, pin_memory=pin,
-        persistent_workers=persist,
+        Subset(val_ram_ds, partitions.calibration), batch_size=train_cfg.batch_size,
+        shuffle=False, num_workers=0, pin_memory=pin, persistent_workers=False,
     )
     test_loader = DataLoader(
-        Subset(val_ds, partitions.test), batch_size=train_cfg.batch_size,
-        shuffle=False, num_workers=data_cfg.num_workers, pin_memory=pin,
-        persistent_workers=persist,
+        Subset(val_ram_ds, partitions.test), batch_size=train_cfg.batch_size,
+        shuffle=False, num_workers=0, pin_memory=pin, persistent_workers=False,
     )
     print(f"Held-out corpus: selection={len(partitions.selection)} calibration={len(partitions.calibration)} "
           f"test={len(partitions.test)} training_duplicates_excluded={len(partitions.excluded_training_duplicates)}; "
@@ -368,19 +407,22 @@ def train(data_cfg, model_cfg, train_cfg, cache=True,
     print(f"Model: {model.num_parameters() / 1e6:.2f}M params, "
           f"{model_cfg.num_classes} classes")
 
+    param_groups = _split_param_groups(model, train_cfg.weight_decay)
+    amp_enabled, amp_dtype, use_scaler = _select_amp(device, train_cfg.amp)
     if train_cfg.sam:
-        optimizer = SAM(model.parameters(), torch.optim.AdamW,
+        if amp_enabled and amp_dtype != torch.bfloat16:
+            amp_enabled, amp_dtype, use_scaler = False, torch.float32, False
+        optimizer = SAM(param_groups, torch.optim.AdamW,
                         rho=train_cfg.sam_rho, adaptive=train_cfg.sam_adaptive,
                         lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
-        amp_enabled, amp_dtype, use_scaler = False, torch.float32, False
         print(f"Optimizer: SAM(AdamW) rho={train_cfg.sam_rho} "
-              f"adaptive={train_cfg.sam_adaptive} (AMP off)")
+              f"adaptive={train_cfg.sam_adaptive} "
+              f"(amp={'bf16' if amp_enabled else 'off'})")
     else:
         optimizer = _make_adamw(
-            model.parameters(), lr=train_cfg.lr,
+            param_groups, lr=train_cfg.lr,
             weight_decay=train_cfg.weight_decay, device=device,
         )
-        amp_enabled, amp_dtype, use_scaler = _select_amp(device, train_cfg.amp)
 
     scheduler = make_scheduler(optimizer, train_cfg, len(train_loader))
     criterion = nn.CrossEntropyLoss(label_smoothing=train_cfg.label_smoothing)
@@ -420,15 +462,20 @@ def train(data_cfg, model_cfg, train_cfg, cache=True,
                 # Two passes: ascent to the worst-case nearby point, then the
                 # real descent step computed there (Foret et al., ICLR 2021).
                 enable_running_stats(model)
-                loss = mixed_loss(train_model(x), y_a, y_b, lam)
+                with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
+                    loss = mixed_loss(train_model(x), y_a, y_b, lam)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
                 optimizer.first_step(zero_grad=True)
 
                 disable_running_stats(model)  # don't double-count BN stats
-                mixed_loss(train_model(x), y_a, y_b, lam).backward()
-                nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
-                optimizer.second_step(zero_grad=True)
+                try:
+                    with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
+                        mixed_loss(train_model(x), y_a, y_b, lam).backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+                    optimizer.second_step(zero_grad=True)
+                finally:
+                    enable_running_stats(model)
             else:
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
@@ -543,6 +590,7 @@ def main():
         data_cfg.small_sample_only = True
         data_cfg.small_sample_size = 60
         data_cfg.augmentations_per_sample = 4
+        train_cfg.batch_size = min(train_cfg.batch_size, 16)
         train_cfg.epochs = 3
         train_cfg.warmup_epochs = 1
         train_cfg.early_stop_patience = 99

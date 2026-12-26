@@ -305,8 +305,10 @@ def tomoe_like(medians_screen, rng):
     pts = np.concatenate(strokes)
     lo, hi = pts.min(0), pts.max(0)
     dx, dy = float(hi[0] - lo[0]), float(hi[1] - lo[1])
-    span_x = dx if dx >= 1e-6 else 1.0
-    span_y = dy if dy >= 1e-6 else 1.0
+    deg_x = dx < 1e-6
+    deg_y = dy < 1e-6
+    span_x = 1.0 if deg_x else dx
+    span_y = 1.0 if deg_y else dy
     lo_x, lo_y = float(lo[0]), float(lo[1])
 
     out = []
@@ -318,10 +320,15 @@ def tomoe_like(medians_screen, rng):
         s = s + rng.normal(0, SHIFT_SIGMA, 2) + rng.normal(0, WOBBLE_SIGMA, s.shape)
         out.append(s)
 
-    # Tomoe fills its box exactly on both axes.
+    # Tomoe fills its box exactly on both axes; keep originally degenerate
+    # axes clamped at span=1.0 so wobble noise is never amplified into 0..1000.
     pts = np.concatenate(out)
     lo, hi = pts.min(0), pts.max(0)
     span = np.where(hi - lo < 1e-6, 1.0, hi - lo)
+    if deg_x:
+        span[0] = 1.0
+    if deg_y:
+        span[1] = 1.0
     return [(s - lo) / span * 1000.0 for s in out]
 
 
